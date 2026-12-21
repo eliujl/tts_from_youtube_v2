@@ -25,7 +25,7 @@ dependencies = [
 asr = ["faster-whisper>=1.1.0"]
 asr_whisperx = ["whisperx>=3.1.0"]  # optional alignment/diarization (heavy)
 tts_piper = ["piper-tts>=1.2.0"]
-tts_microsoft = ["edge-tts>=7.2.0,<8.0.0"]
+tts_microsoft = ["edge-tts>=7.4.2,<8.0.0"]
 tts_coqui = ["TTS>=0.22.0; python_version<'3.12'"]
 ui = ["gradio>=4.0.0"]
 dev = ["ruff>=0.5.0", "pytest>=8.0.0"]

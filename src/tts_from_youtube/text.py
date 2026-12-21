@@ -91,12 +91,12 @@ def _load_pdf(path: Path) -> str:
 
 
 def load_text_input(path: Path) -> str:
-    """Load text from a .txt, .md, .vtt, or text-based .pdf file."""
+    """Load text from a .txt, .md, .vtt, .xml, .ssml, or text-based .pdf file."""
     src = Path(path).expanduser().resolve()
     suffix = src.suffix.lower()
 
-    if suffix in {".txt", ".md"}:
-        return src.read_text(encoding="utf-8").strip()
+    if suffix in {".txt", ".md", ".xml", ".ssml"}:
+        return src.read_text(encoding="utf-8-sig").strip()
 
     if suffix == ".vtt":
         lines = src.read_text(encoding="utf-8").splitlines()

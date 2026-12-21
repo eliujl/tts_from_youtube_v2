@@ -468,7 +468,16 @@ def _run(
                 0.05 + (0.9 * (index - 1) / max(total, 1)),
                 desc=f"Processing local file {index} of {total}…",
             )
-            out_dirs.append(run_local_file(Path(path_str), cfg))
+            try:
+                out_dirs.append(run_local_file(Path(path_str), cfg))
+            except Exception as exc:
+                detail = str(exc).strip() or exc.__class__.__name__
+                name = Path(path_str).name
+                raise gr.Error(
+                    f"Local file processing failed for {name}.\n\n{detail}\n\n"
+                    "For XML/SSML files, use TTS = microsoft. If Microsoft rejects SSML, "
+                    "the app retries with the readable text so tags are not spoken aloud."
+                ) from exc
         progress(0.98, desc="Collecting artifacts…")
         return _collect_artifacts(out_dirs)
 
@@ -491,7 +500,14 @@ def _run(
     # Local file
     if not local_paths:
         raise gr.Error("Please upload one or more local audio/video/text files.")
-    out_dirs = [run_local_file(Path(path_str), cfg) for path_str in local_paths]
+    out_dirs = []
+    for path_str in local_paths:
+        try:
+            out_dirs.append(run_local_file(Path(path_str), cfg))
+        except Exception as exc:
+            detail = str(exc).strip() or exc.__class__.__name__
+            name = Path(path_str).name
+            raise gr.Error(f"Local file processing failed for {name}.\n\n{detail}") from exc
     return _collect_artifacts(out_dirs)
 
 
@@ -558,6 +574,8 @@ def build_app(default_out: str = "out") -> gr.Blocks:
                         ".txt",
                         ".md",
                         ".vtt",
+                        ".xml",
+                        ".ssml",
                         ".pdf",
                     ],
                     file_count="multiple",
@@ -565,7 +583,7 @@ def build_app(default_out: str = "out") -> gr.Blocks:
                     scale=2,
                 )
             gr.Markdown(
-                "Provide at least one input. Webpage and local `.txt`/`.md`/`.vtt`/text-based `.pdf` "
+                "Provide at least one input. Webpage and local `.txt`/`.md`/`.vtt`/`.xml`/`.ssml`/text-based `.pdf` "
                 "inputs skip ASR and create reviewable text artifacts before optional TTS."
             )
 
@@ -848,7 +866,7 @@ def build_app(default_out: str = "out") -> gr.Blocks:
             "- **Webpage** mode fetches an article URL, saves extracted text, and skips ASR.\n"
             "- Review `transcript_clean.txt` or `transcript_tts.txt` before sending private text to online TTS.\n"
             "- **Local file** mode accepts one or many audio/video/text files and processes them one by one.\n"
-            "- `.txt`/`.md`/`.vtt` and text-based `.pdf` inputs skip ASR and go straight to optional polish/TTS.\n"
+            "- `.txt`/`.md`/`.vtt`/`.xml`/`.ssml` and text-based `.pdf` inputs skip ASR and go straight to optional polish/TTS.\n"
             "- Scanned/image-only PDFs must be OCRed first.\n"
             "- **Ollama polish** stays on localhost; online-compatible endpoints require explicit consent.\n"
             "- **Microsoft TTS** sends extracted transcript text to Microsoft's online speech service.\n"

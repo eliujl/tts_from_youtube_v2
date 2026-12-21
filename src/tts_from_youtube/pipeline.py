@@ -193,6 +193,7 @@ def _run_text(
     *,
     source: dict[str, object],
     remove_fillers: bool = False,
+    preserve_tts_source: bool = False,
 ) -> Path:
     ensure_dir(cfg.out_dir)
     if cfg.tts_speed <= 0:
@@ -205,16 +206,23 @@ def _run_text(
 
     transcript_txt = _artifact_path(work_dir, "transcript", "txt")
     transcript_txt.write_text(raw_text.rstrip() + "\n", encoding="utf-8")
-    cleaned = basic_cleanup(
-        raw_text,
-        remove_fillers=remove_fillers,
-        preserve_paragraph_breaks=(
-            cfg.preserve_paragraph_breaks or cfg.polish_backend != "none"
-        ),
-    )
+    if preserve_tts_source:
+        if cfg.polish_backend != "none":
+            raise ValueError("SSML input cannot be AI-polished because it must be passed to Microsoft TTS unchanged.")
+        cleaned = raw_text.strip()
+        tts_text = cleaned
+        transcript_tts = None
+    else:
+        cleaned = basic_cleanup(
+            raw_text,
+            remove_fillers=remove_fillers,
+            preserve_paragraph_breaks=(
+                cfg.preserve_paragraph_breaks or cfg.polish_backend != "none"
+            ),
+        )
+        tts_text, transcript_tts = _prepare_tts_text(cleaned, work_dir, cfg)
     transcript_clean = _artifact_path(work_dir, "transcript_clean", "txt")
     transcript_clean.write_text(cleaned + "\n", encoding="utf-8")
-    tts_text, transcript_tts = _prepare_tts_text(cleaned, work_dir, cfg)
     tts_path = _synthesize(tts_text, work_dir, cfg)
 
     _write_manifest(
@@ -335,8 +343,15 @@ def run_local_file(path: Path, cfg: RunConfig) -> Path:
     title = sanitize_filename(src.stem)
 
     # Text-first path: no ASR needed, synthesize directly from provided text/document.
-    if src.suffix.lower() in {".txt", ".md", ".vtt", ".pdf"}:
+    if src.suffix.lower() in {".txt", ".md", ".vtt", ".pdf", ".xml", ".ssml"}:
         raw_text = load_text_input(src)
+        preserve_tts_source = False
+        if src.suffix.lower() in {".xml", ".ssml"}:
+            from .tts.microsoft_tts import detect_format, is_valid_ssml
+
+            preserve_tts_source = detect_format(raw_text) == "ssml" and is_valid_ssml(raw_text)
+            if preserve_tts_source and cfg.tts_backend not in {"microsoft", "none"}:
+                raise ValueError("SSML local files require Microsoft TTS, or choose tts none to extract/review only.")
         return _run_text(
             raw_text,
             title,
@@ -345,6 +360,7 @@ def run_local_file(path: Path, cfg: RunConfig) -> Path:
                 "source_file": str(src),
                 "input_kind": "text",
             },
+            preserve_tts_source=preserve_tts_source,
         )
 
     # Normalize/extract audio for ASR

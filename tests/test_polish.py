@@ -128,6 +128,41 @@ def test_text_pipeline_writes_separate_tts_transcript(
     assert manifest["artifacts"]["transcript_tts"].endswith("lecture.transcript_tts.txt")
 
 
+
+def test_local_ssml_file_preserves_content_for_microsoft_tts(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "chapter.xml"
+    ssml = '<speak><voice name="zh-CN-XiaoxiaoNeural">你好<break time="200ms"/></voice></speak>'
+    source.write_text(ssml, encoding="utf-8")
+    captured: dict[str, str] = {}
+
+    def fake_synthesize(text: str, out_dir, cfg):
+        captured["text"] = text
+        out_file = out_dir / "chapter.mp3"
+        out_file.write_bytes(b"mp3")
+        return out_file
+
+    monkeypatch.setattr("tts_from_youtube.pipeline._synthesize", fake_synthesize)
+    cfg = RunConfig(out_dir=tmp_path / "out", tts_backend="microsoft")
+
+    output_dir = run_local_file(source, cfg)
+
+    assert captured["text"] == ssml
+    assert (output_dir / "chapter.transcript_clean.txt").read_text(encoding="utf-8") == ssml + "\n"
+    manifest = json.loads((output_dir / "chapter.manifest.json").read_text(encoding="utf-8"))
+    assert manifest["tts"]["backend"] == "microsoft"
+
+
+def test_local_ssml_file_rejects_non_microsoft_tts(tmp_path) -> None:
+    source = tmp_path / "chapter.ssml"
+    source.write_text("<speak>你好</speak>", encoding="utf-8")
+    cfg = RunConfig(out_dir=tmp_path / "out", tts_backend="piper")
+
+    with pytest.raises(ValueError, match="SSML local files require Microsoft TTS"):
+        run_local_file(source, cfg)
+
+
 def test_polish_checkpoints_resume_completed_chunks(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -18,7 +18,7 @@ A local pipeline to:
 - **YouTube** video or **playlist**
 - **Webpage article URL**: ordinary `http://` or `https://` pages with readable HTML article text
 - **Local file upload**: `.mp4/.mkv/.webm/.mov/.mp3/.wav/.m4a/.flac/.ogg/.aac`
-- **Text/document input for direct TTS**: `.txt/.md/.vtt/.pdf` (skips ASR)
+- **Text/document input for direct TTS**: `.txt/.md/.vtt/.xml/.ssml/.pdf` (skips ASR)
 - PDFs must contain selectable text; scanned/image-only PDFs require OCR first
 
 ### Modes
@@ -232,6 +232,15 @@ y2tts local "C:\path\to\script.txt" --out out --tts microsoft --mp3 \
 Microsoft TTS sends transcript text to Microsoft's online Edge speech service. It is best-effort and requires internet access.
 The WebUI offers `en-US-MichelleNeural` and `zh-CN-XiaoxiaoNeural` by default and also accepts any other Microsoft Edge neural voice name.
 
+For direct file-to-MP3 synthesis with Microsoft `zh-CN-XiaoxiaoNeural`, use the Python wrapper. It accepts UTF-8 `.txt`, `.xml`, and `.ssml` files, detects plain text versus SSML automatically, and preserves the input filename by default:
+
+```bash
+python tts.py input.txt --mode auto --style natural
+python tts.py input.xml --mode auto --style basic --output input.mp3
+```
+
+Plain text can be used as-is with `--style basic`, or converted to SSML-style phrasing with dynamic pauses using `--style natural` or `--style audiobook`. Existing SSML is sent as markup when possible. If Microsoft rejects the markup or the SSML is malformed, synthesis falls back to readable text without custom SSML pauses. Install or upgrade the Microsoft extra with `python -m pip install --upgrade -e ".[tts_microsoft]"` to use Edge TTS 7.4.2 or later.
+
 ### Recommended high-quality transcript workflow
 
 1. Keep the original ASR transcript unchanged.
@@ -270,7 +279,7 @@ UI supports:
 - The URL box accepts multiple YouTube links or multiple webpage links, one per line
 - Webpage input extracts article text and skips ASR
 - Webpage input can optionally load browser cookies for logged-in pages
-- `.txt/.md/.vtt/.pdf` local inputs go directly to optional polish/TTS
+- `.txt/.md/.vtt/.xml/.ssml/.pdf` local inputs go directly to optional polish/TTS
 - PDF extraction supports selectable-text PDFs; scanned/image-only PDFs require OCR first
 - Task selection: **Run / Transcribe only / Download only (YouTube)**
 - Multiple local uploads are processed one by one into separate output folders
