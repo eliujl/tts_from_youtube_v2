@@ -7,9 +7,8 @@ from typing import Any
 
 import gradio as gr
 
-from .pipeline import RunConfig, download_only, run_local_file, run_many, run_webpage
+from .pipeline import BatchError, RunConfig, download_only, run_local_file, run_many, run_webpage
 from .polish import list_ollama_models
-from .webpage import WebpageExtractionError
 
 
 def _is_youtube_url(url: str) -> bool:
@@ -267,6 +266,21 @@ def _collect_artifacts(out_dirs: list[Path]) -> tuple[str, str, list[str]]:
     return "\n".join(summary_lines), preview, [str(p) for p in uniq]
 
 
+def _with_failures(
+    result: tuple[str, str, list[str]], failures: list[tuple[str, str]]
+) -> tuple[str, str, list[str]]:
+    """Add a list of failed items to the status text of a partly finished batch."""
+    status, preview, files = result
+    if failures:
+        lines = "\n".join(f"- {label}: {message}" for label, message in failures)
+        status = f"{status}\n\n{len(failures)} item(s) failed:\n{lines}".strip()
+    return status, preview, files
+
+
+def _error_text(exc: BaseException) -> str:
+    return str(exc).strip() or exc.__class__.__name__
+
+
 def _run(
     source_type: str,
     youtube_url: str,
@@ -352,10 +366,19 @@ def _run(
         progress(0.05, desc="Downloading…")
         out_dirs: list[Path] = []
         total = len(url_entries)
+        failures: list[tuple[str, str]] = []
         for index, url in enumerate(url_entries, start=1):
             progress(0.05 + (0.9 * (index - 1) / max(total, 1)), desc=f"Downloading link {index} of {total}…")
-            out_dirs.extend(download_only(url, cfg, kind=dl_kind_norm, audio_format=dl_audio_format_norm))
-        return _collect_artifacts(out_dirs)
+            try:
+                out_dirs.extend(download_only(url, cfg, kind=dl_kind_norm, audio_format=dl_audio_format_norm))
+            except BatchError as exc:
+                out_dirs.extend(exc.completed)
+                failures.extend((label, _error_text(err)) for label, err in exc.failures)
+            except Exception as exc:
+                failures.append((url, _error_text(exc)))
+        if failures and not out_dirs:
+            raise gr.Error("Download failed.\n\n" + "\n".join(f"{u}: {m}" for u, m in failures))
+        return _with_failures(_collect_artifacts(out_dirs), failures)
 
     # ASR/TTS runs
     cfg = RunConfig(
@@ -422,12 +445,14 @@ def _run(
             browser_profile = None
         out_dirs: list[Path] = []
         total = len(url_entries)
-        try:
-            for index, url in enumerate(url_entries, start=1):
-                progress(
-                    0.1 + (0.85 * (index - 1) / max(total, 1)),
-                    desc=f"Fetching webpage {index} of {total}…",
-                )
+        failures: list[tuple[str, str]] = []
+        first_error: BaseException | None = None
+        for index, url in enumerate(url_entries, start=1):
+            progress(
+                0.1 + (0.85 * (index - 1) / max(total, 1)),
+                desc=f"Fetching webpage {index} of {total}…",
+            )
+            try:
                 out_dirs.append(
                     run_webpage(
                         url,
@@ -438,24 +463,21 @@ def _run(
                         cookie_file=cookie_file,
                     )
                 )
-        except WebpageExtractionError as exc:
-            message = _webpage_error_message(
-                exc,
-                url=url_entries[min(len(out_dirs), len(url_entries) - 1)],
-                browser_cookies_from=browser_cookies,
-                browser_profile=browser_profile,
-            )
-            raise gr.Error(message) from exc
-        except Exception as exc:
-            message = _webpage_error_message(
-                exc,
-                url=url_entries[min(len(out_dirs), len(url_entries) - 1)],
-                browser_cookies_from=browser_cookies,
-                browser_profile=browser_profile,
-            )
-            raise gr.Error(message) from exc
+            except Exception as exc:
+                message = _webpage_error_message(
+                    exc,
+                    url=url,
+                    browser_cookies_from=browser_cookies,
+                    browser_profile=browser_profile,
+                )
+                if total == 1:
+                    raise gr.Error(message) from exc
+                first_error = first_error or exc
+                failures.append((url, message))
+        if failures and not out_dirs:
+            raise gr.Error("\n\n".join(m for _, m in failures)) from first_error
         progress(0.98, desc="Collecting artifacts…")
-        return _collect_artifacts(out_dirs)
+        return _with_failures(_collect_artifacts(out_dirs), failures)
 
     # Prefer local file(s) if uploaded, even if dropdown payload is malformed.
     if source_type_norm == "Local file" or (local_paths and not url_text):
@@ -463,6 +485,7 @@ def _run(
             raise gr.Error("Please upload one or more local audio/video/text files.")
         out_dirs: list[Path] = []
         total = len(local_paths)
+        local_failures: list[tuple[str, str]] = []
         for index, path_str in enumerate(local_paths, start=1):
             progress(
                 0.05 + (0.9 * (index - 1) / max(total, 1)),
@@ -471,15 +494,22 @@ def _run(
             try:
                 out_dirs.append(run_local_file(Path(path_str), cfg))
             except Exception as exc:
-                detail = str(exc).strip() or exc.__class__.__name__
+                detail = _error_text(exc)
                 name = Path(path_str).name
-                raise gr.Error(
-                    f"Local file processing failed for {name}.\n\n{detail}\n\n"
-                    "For XML/SSML files, use TTS = microsoft. If Microsoft rejects SSML, "
-                    "the app retries with the readable text so tags are not spoken aloud."
-                ) from exc
+                if total == 1:
+                    raise gr.Error(
+                        f"Local file processing failed for {name}.\n\n{detail}\n\n"
+                        "For XML/SSML files, use TTS = microsoft. If Microsoft rejects SSML, "
+                        "the app retries with the readable text so tags are not spoken aloud."
+                    ) from exc
+                local_failures.append((name, detail))
+        if local_failures and not out_dirs:
+            raise gr.Error(
+                "Local file processing failed.\n\n"
+                + "\n".join(f"{n}: {m}" for n, m in local_failures)
+            )
         progress(0.98, desc="Collecting artifacts…")
-        return _collect_artifacts(out_dirs)
+        return _with_failures(_collect_artifacts(out_dirs), local_failures)
 
     if source_type_norm == "YouTube":
         if not url_entries:
@@ -492,10 +522,19 @@ def _run(
             )
         out_dirs = []
         total = len(url_entries)
+        failures = []
         for index, url in enumerate(url_entries, start=1):
             progress(0.05 + (0.9 * (index - 1) / max(total, 1)), desc=f"Processing YouTube link {index} of {total}…")
-            out_dirs.extend(run_many(url, cfg))
-        return _collect_artifacts(out_dirs)
+            try:
+                out_dirs.extend(run_many(url, cfg))
+            except BatchError as exc:
+                out_dirs.extend(exc.completed)
+                failures.extend((label, _error_text(err)) for label, err in exc.failures)
+            except Exception as exc:
+                failures.append((url, _error_text(exc)))
+        if failures and not out_dirs:
+            raise gr.Error("Processing failed.\n\n" + "\n".join(f"{u}: {m}" for u, m in failures))
+        return _with_failures(_collect_artifacts(out_dirs), failures)
 
     # Local file
     if not local_paths:

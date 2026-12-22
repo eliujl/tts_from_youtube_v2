@@ -7,7 +7,13 @@ from typing import Literal
 
 from .asr.faster_whisper_asr import Transcript, transcribe_faster_whisper
 from .audio import normalize_for_asr, retime_wav, wav_to_mp3
-from .download import DownloadResult, download_best_audio, download_video, expand_url
+from .download import (
+    DownloadResult,
+    VideoItem,
+    download_best_audio,
+    download_video,
+    expand_url,
+)
 from .polish import PolishBackend, PolishConfig, polish_transcript
 from .text import basic_cleanup, load_text_input, tts_cleanup
 from .utils import ensure_dir, sanitize_filename
@@ -53,6 +59,23 @@ class RunConfig:
     download_captions: bool = True
     make_mp3: bool = False
     remove_fillers: bool = True
+
+
+class BatchError(RuntimeError):
+    """Some items of a playlist or batch failed; the others completed.
+
+    ``completed`` holds the output folders that finished, and ``failures``
+    holds ``(item label, exception)`` pairs for the ones that did not.
+    """
+
+    def __init__(self, completed: list[Path], failures: list[tuple[str, BaseException]]):
+        self.completed = list(completed)
+        self.failures = list(failures)
+        lines = [f"{label}: {exc}" for label, exc in self.failures]
+        super().__init__(
+            f"{len(self.failures)} of {len(self.completed) + len(self.failures)} items failed:\n"
+            + "\n".join(lines)
+        )
 
 
 def _write_manifest(out_dir: Path, payload: dict) -> None:
@@ -461,52 +484,78 @@ def download_only(url: str, cfg: RunConfig, *, kind: str = "video", audio_format
     if audio_fmt not in {"wav", "mp3"}:
         raise ValueError("audio_format must be 'wav' or 'mp3'")
 
-    out_paths: list[Path] = []
-    for item in items:
-        if kind == "video":
-            # Put each item in its own folder
-            title = sanitize_filename(item.title or "video")
-            work_dir = ensure_dir(cfg.out_dir / title)
-            v = download_video(item, work_dir)
-            _write_manifest(
-                work_dir,
-                {
-                    "source_url": item.url,
-                    "title": v.title,
-                    "video_id": v.video_id,
-                    "download_kind": "video",
-                    "video_path": str(v.video_path),
-                },
-            )
-            out_paths.append(work_dir)
-        elif kind == "audio":
-            title = sanitize_filename(item.title or "audio")
-            work_dir = ensure_dir(cfg.out_dir / title)
-            a = download_best_audio(item, work_dir, download_captions=False, preferred_codec=audio_fmt)
-            _write_manifest(
-                work_dir,
-                {
-                    "source_url": item.url,
-                    "title": a.title,
-                    "video_id": a.video_id,
-                    "download_kind": "audio",
-                    "audio_format": audio_fmt,
-                    "audio_path": str(a.audio_path),
-                },
-            )
-            out_paths.append(work_dir)
-        else:
-            raise ValueError("kind must be 'video' or 'audio'")
+    if kind not in {"video", "audio"}:
+        raise ValueError("kind must be 'video' or 'audio'")
 
+    out_paths: list[Path] = []
+    failures: list[tuple[str, BaseException]] = []
+    for item in items:
+        try:
+            out_paths.append(_download_one(item, cfg, kind=kind, audio_fmt=audio_fmt))
+        except Exception as exc:
+            if len(items) == 1:
+                raise
+            failures.append((item.title or item.url, exc))
+    if failures:
+        raise BatchError(out_paths, failures)
     return out_paths
 
 
+def _download_one(item: VideoItem, cfg: RunConfig, *, kind: str, audio_fmt: str) -> Path:
+    if kind == "video":
+        # Put each item in its own folder
+        title = sanitize_filename(item.title or "video")
+        work_dir = ensure_dir(cfg.out_dir / title)
+        v = download_video(item, work_dir)
+        _write_manifest(
+            work_dir,
+            {
+                "source_url": item.url,
+                "title": v.title,
+                "video_id": v.video_id,
+                "download_kind": "video",
+                "video_path": str(v.video_path),
+            },
+        )
+        return work_dir
+    else:
+        title = sanitize_filename(item.title or "audio")
+        work_dir = ensure_dir(cfg.out_dir / title)
+        a = download_best_audio(item, work_dir, download_captions=False, preferred_codec=audio_fmt)
+        _write_manifest(
+            work_dir,
+            {
+                "source_url": item.url,
+                "title": a.title,
+                "video_id": a.video_id,
+                "download_kind": "audio",
+                "audio_format": audio_fmt,
+                "audio_path": str(a.audio_path),
+            },
+        )
+        return work_dir
+
 
 def run_many(url: str, cfg: RunConfig) -> list[Path]:
+    """Run every video of a URL (one video or a playlist).
+
+    A failed video does not stop the rest of a playlist; after the last one,
+    ``BatchError`` reports which failed and which completed. A single video
+    raises its own error unchanged.
+    """
     ensure_dir(cfg.out_dir)
     items = expand_url(url)
+    if len(items) == 1:
+        return [run_single(items[0].url, cfg)]
+
     out_paths: list[Path] = []
+    failures: list[tuple[str, BaseException]] = []
     for item in items:
-        # Use the item URL as a single video run (playlist already expanded)
-        out_paths.append(run_single(item.url, cfg))
+        try:
+            # Use the item URL as a single video run (playlist already expanded)
+            out_paths.append(run_single(item.url, cfg))
+        except Exception as exc:
+            failures.append((item.title or item.url, exc))
+    if failures:
+        raise BatchError(out_paths, failures)
     return out_paths

@@ -236,3 +236,54 @@ def test_run_tts_long_file_chunks_text(tmp_path, monkeypatch) -> None:
     assert result.chunks == 3
     assert [len(part) for part in captured] == [3000, 3000, 500]
     assert result.output_file.read_bytes() == b"joined"
+
+
+def test_chunk_retry_recovers_from_a_dropped_request(tmp_path, monkeypatch) -> None:
+    from tts_from_youtube.tts import microsoft_tts
+
+    calls: list[int] = []
+
+    async def flaky(payload, output_file, **kwargs):
+        calls.append(1)
+        if len(calls) < 3:
+            output_file.write_bytes(b"partial")
+            raise ConnectionError("connection reset")
+        output_file.write_bytes(b"mp3")
+        return False
+
+    monkeypatch.setattr(microsoft_tts, "_save_edge_payload", flaky)
+    monkeypatch.setattr(microsoft_tts.time, "sleep", lambda seconds: None)
+    out = tmp_path / "part.mp3"
+
+    assert microsoft_tts._save_chunk_with_retry("hello", out, voice="v") is False
+    assert len(calls) == 3
+    assert out.read_bytes() == b"mp3"
+
+
+def test_chunk_retry_gives_up_after_three_attempts(tmp_path, monkeypatch) -> None:
+    from tts_from_youtube.tts import microsoft_tts
+
+    async def always_fail(payload, output_file, **kwargs):
+        raise ConnectionError("offline")
+
+    monkeypatch.setattr(microsoft_tts, "_save_edge_payload", always_fail)
+    monkeypatch.setattr(microsoft_tts.time, "sleep", lambda seconds: None)
+
+    with pytest.raises(ConnectionError, match="offline"):
+        microsoft_tts._save_chunk_with_retry("hello", tmp_path / "part.mp3", voice="v")
+
+
+def test_missing_edge_tts_is_not_retried(tmp_path, monkeypatch) -> None:
+    from tts_from_youtube.tts import microsoft_tts
+
+    calls: list[int] = []
+
+    async def missing(payload, output_file, **kwargs):
+        calls.append(1)
+        raise microsoft_tts.MicrosoftTTSUnavailable("install edge-tts")
+
+    monkeypatch.setattr(microsoft_tts, "_save_edge_payload", missing)
+
+    with pytest.raises(microsoft_tts.MicrosoftTTSUnavailable):
+        microsoft_tts._save_chunk_with_retry("hello", tmp_path / "part.mp3", voice="v")
+    assert calls == [1]

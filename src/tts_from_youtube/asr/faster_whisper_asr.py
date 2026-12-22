@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,44 @@ class Transcript:
         return srt.compose(subs)
 
 
+_MODEL_CACHE: dict[tuple[str, str, str], Any] = {}
+
+
+def resolve_device(device: str = "auto") -> str:
+    """Pick "cuda" when CTranslate2 (faster-whisper's engine) can see a GPU.
+
+    PyTorch is not a faster-whisper dependency, so it is only a fallback.
+    """
+    if device != "auto":
+        return device
+    try:
+        import ctranslate2  # type: ignore
+
+        if ctranslate2.get_cuda_device_count() > 0:
+            return "cuda"
+        return "cpu"
+    except Exception:
+        pass
+    try:
+        import torch  # type: ignore
+
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    except Exception:
+        return "cpu"
+
+
+def load_whisper_model(model: str, device: str, compute_type: str):
+    """Load a WhisperModel once per (model, device, compute_type) and reuse it."""
+    key = (model, device, compute_type)
+    cached = _MODEL_CACHE.get(key)
+    if cached is None:
+        from faster_whisper import WhisperModel
+
+        cached = WhisperModel(model, device=device, compute_type=compute_type)
+        _MODEL_CACHE[key] = cached
+    return cached
+
+
 def transcribe_faster_whisper(
     audio_path: Path,
     *,
@@ -57,37 +96,46 @@ def transcribe_faster_whisper(
     - device: "auto"|"cpu"|"cuda"
     - compute_type: e.g. "int8", "float16", "int8_float16"
     """
-    from faster_whisper import WhisperModel
-
-    if device == "auto":
-        # Faster-Whisper handles "cuda" only if the underlying CTranslate2 build supports it.
-        # We keep it simple: prefer CUDA if available via torch.
-        try:
-            import torch  # type: ignore
-
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-        except Exception:
-            device = "cpu"
-
+    auto_device = device == "auto"
+    device = resolve_device(device)
     if compute_type is None:
         compute_type = "float16" if device == "cuda" else "int8"
 
-    fw = WhisperModel(model, device=device, compute_type=compute_type)
-    segments_iter, info = fw.transcribe(
-        str(audio_path),
-        beam_size=beam_size,
-        language=language,
-        vad_filter=vad_filter,
-        word_timestamps=word_timestamps,
-        condition_on_previous_text=condition_on_previous_text,
-    )
+    def _run(run_device: str, run_compute_type: str):
+        fw = load_whisper_model(model, run_device, run_compute_type)
+        segments_iter, run_info = fw.transcribe(
+            str(audio_path),
+            beam_size=beam_size,
+            language=language,
+            vad_filter=vad_filter,
+            word_timestamps=word_timestamps,
+            condition_on_previous_text=condition_on_previous_text,
+        )
+        run_segments: list[Segment] = []
+        # Segments are produced lazily, so GPU library errors surface here.
+        for seg in segments_iter:
+            words = None
+            if getattr(seg, "words", None):
+                words = [
+                    {"start": w.start, "end": w.end, "word": w.word, "probability": w.probability}
+                    for w in seg.words
+                ]
+            run_segments.append(Segment(start=seg.start, end=seg.end, text=seg.text, words=words))
+        return run_segments, run_info
 
-    segments: list[Segment] = []
-    for seg in segments_iter:
-        words = None
-        if getattr(seg, "words", None):
-            words = [{"start": w.start, "end": w.end, "word": w.word, "probability": w.probability} for w in seg.words]
-        segments.append(Segment(start=seg.start, end=seg.end, text=seg.text, words=words))
+    try:
+        segments, info = _run(device, compute_type)
+    except (RuntimeError, OSError, ValueError) as exc:
+        if not (auto_device and device == "cuda"):
+            raise
+        # A GPU is visible but its CUDA libraries are missing or unusable.
+        warnings.warn(
+            f"faster-whisper could not use the GPU ({exc}); falling back to CPU.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        _MODEL_CACHE.pop((model, device, compute_type), None)
+        segments, info = _run("cpu", "int8")
 
     return Transcript(
         language=getattr(info, "language", None),

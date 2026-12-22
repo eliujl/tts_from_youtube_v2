@@ -13,7 +13,14 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from .pipeline import RunConfig, download_only, run_local_file, run_many, run_webpage
+from .pipeline import (
+    BatchError,
+    RunConfig,
+    download_only,
+    run_local_file,
+    run_many,
+    run_webpage,
+)
 
 app = typer.Typer(
     add_completion=False,
@@ -45,6 +52,17 @@ def _print_done(paths: list[Path]) -> None:
     tbl.add_column("Output folder", overflow="fold")
     for p in paths:
         tbl.add_row(str(p))
+    console.print(tbl)
+
+
+def _print_batch_error(exc: BatchError) -> None:
+    if exc.completed:
+        _print_done(exc.completed)
+    tbl = Table(title=f"Failed ({len(exc.failures)})")
+    tbl.add_column("Item", overflow="fold")
+    tbl.add_column("Error", overflow="fold")
+    for label, err in exc.failures:
+        tbl.add_row(label, str(err) or err.__class__.__name__)
     console.print(tbl)
 
 
@@ -175,7 +193,11 @@ def transcribe(
         tts_backend="none",
         make_mp3=False,
     )
-    paths = run_many(url, cfg)
+    try:
+        paths = run_many(url, cfg)
+    except BatchError as exc:
+        _print_batch_error(exc)
+        raise typer.Exit(code=1) from exc
     _print_done(paths)
 
 
@@ -274,7 +296,11 @@ def run(
         coqui_speaker_wav=coqui_speaker_wav,
         coqui_language=coqui_language,
     )
-    paths = run_many(url, cfg)
+    try:
+        paths = run_many(url, cfg)
+    except BatchError as exc:
+        _print_batch_error(exc)
+        raise typer.Exit(code=1) from exc
     _print_done(paths)
 
 @app.command()
@@ -389,7 +415,11 @@ def download(
     """Download YouTube video/playlist only (no ASR/TTS)."""
     _reject_non_youtube_run_url(url)
     cfg = RunConfig(out_dir=out, tts_backend="none", make_mp3=False)
-    paths = download_only(url, cfg, kind=kind, audio_format=audio_format)
+    try:
+        paths = download_only(url, cfg, kind=kind, audio_format=audio_format)
+    except BatchError as exc:
+        _print_batch_error(exc)
+        raise typer.Exit(code=1) from exc
     _print_done(paths)
 
 

@@ -4,17 +4,38 @@ from pathlib import Path
 
 import regex as re
 
+# Only pure hesitation sounds. Words such as "like", "you know" and "I mean"
+# are often real content ("I like this model"), so they are kept.
 _FILLS = re.compile(
-    r"\b(um+|uh+|er+|ah+|like|you\s+know|i\s+mean)\b",
+    r"(?:,\s*)?(?<![\w'-])(?:u+m+|u+h+|e+r+m*|a+h+|h+m+)(?![\w'-]),?",
     flags=re.IGNORECASE,
 )
+# A filler that forms a whole sentence ("... 5%. Hmm. Next ...").
+_FILL_SENTENCE = re.compile(
+    r"(?:(?<=^)|(?<=[.!?]\s))(?:u+m+|u+h+|e+r+m*|a+h+|h+m+)[.!?]+\s*",
+    flags=re.IGNORECASE,
+)
+
+# Transcript-style timestamps: "[00:12]", "(1:02:03)", or a bare time at the
+# start of a line ("0:00 Intro"). Times inside sentences ("at 10:30") are kept.
+_BRACKETED_TIMESTAMP = re.compile(r"[\[(]\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?[\])]")
+_LEADING_TIMESTAMP = re.compile(
+    r"^\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?(?:\s*[-–|]\s*|\s+)(?!(?:[ap]\.?m\b))",
+    flags=re.IGNORECASE,
+)
+_LEADING_DATETIME = re.compile(
+    r"^\[?\d{4}[-/]\d{1,2}[-/]\d{1,2}[ T-]\d{1,2}[:.-]\d{2}(?::\d{2})?\]?\s*"
+)
+_ONLY_TIMESTAMP = re.compile(r"\[?\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?\]?")
 
 
 def _cleanup_paragraph(text: str, *, remove_fillers: bool) -> str:
     text = re.sub(r"\s+", " ", text).strip()
     if remove_fillers:
-        text = _FILLS.sub("", text)
+        text = _FILL_SENTENCE.sub("", text)
+        text = _FILLS.sub(" ", text)
         text = re.sub(r"\s+", " ", text).strip()
+        text = re.sub(r"\s+([,.!?;:])", r"\1", text)
     return text
 
 
@@ -48,12 +69,12 @@ def tts_cleanup(text: str) -> str:
             continue
         if re.fullmatch(r".{2,120}\s*(?:\.{2,}|…{2,})\s*\d+", stripped):
             continue
-        stripped = re.sub(
-            r"\b\d{4}[-/]\d{1,2}[-/]\d{1,2}[ T-]\d{1,2}[:.-]\d{2}(?::\d{2})?\b",
-            "",
-            stripped,
-        )
-        stripped = re.sub(r"\[?\b\d{1,2}:\d{2}(?::\d{2})?\b\]?", "", stripped)
+        if _ONLY_TIMESTAMP.fullmatch(stripped):
+            continue
+        stripped = _LEADING_DATETIME.sub("", stripped)
+        stripped = _LEADING_TIMESTAMP.sub("", stripped)
+        stripped = _BRACKETED_TIMESTAMP.sub("", stripped)
+        stripped = re.sub(r"[ \t]{2,}", " ", stripped).strip()
         stripped = re.sub(r"(?<=[\p{Han}\p{P}])\s+(?=[\p{Han}\p{P}])", "", stripped)
         if stripped:
             kept.append(stripped)

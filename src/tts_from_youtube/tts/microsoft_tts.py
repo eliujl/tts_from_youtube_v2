@@ -6,13 +6,14 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
 
-from ..audio import concat_wavs, require_ffmpeg
+from ..audio import concat_wavs, ffmpeg_concat_list, require_ffmpeg
 
 DEFAULT_MICROSOFT_VOICE = "zh-CN-XiaoxiaoNeural"
 FormatMode = Literal["auto", "plain", "ssml"]
@@ -226,6 +227,50 @@ def _chunk_payload(
     return chunks, "ssml", True
 
 
+class MicrosoftTTSUnavailable(RuntimeError):
+    """The edge-tts package is not installed; retrying cannot help."""
+
+
+_CHUNK_ATTEMPTS = 3
+_RETRY_BASE_DELAY_SECONDS = 2.0
+
+
+def _save_chunk_with_retry(
+    payload: str,
+    output_file: Path,
+    *,
+    voice: str,
+    rate: str = "+0%",
+    input_format: DetectedFormat = "plain",
+    attempts: int = _CHUNK_ATTEMPTS,
+    base_delay: float = _RETRY_BASE_DELAY_SECONDS,
+) -> bool:
+    """Synthesize one chunk, retrying transient service or network errors.
+
+    The online service occasionally drops a request; without a retry, one
+    dropped chunk late in a long text would discard all earlier chunks.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            return asyncio.run(
+                _save_edge_payload(
+                    payload,
+                    output_file,
+                    voice=voice,
+                    rate=rate,
+                    input_format=input_format,
+                )
+            )
+        except MicrosoftTTSUnavailable:
+            raise
+        except Exception:
+            output_file.unlink(missing_ok=True)
+            if attempt == attempts:
+                raise
+            time.sleep(base_delay * 2 ** (attempt - 1))
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 async def _save_edge_payload(
     payload: str,
     output_file: Path,
@@ -237,7 +282,7 @@ async def _save_edge_payload(
     try:
         import edge_tts
     except ImportError as exc:  # pragma: no cover - depends on optional extra
-        raise RuntimeError(
+        raise MicrosoftTTSUnavailable(
             'Microsoft TTS requires edge-tts. Install it with: pip install -e ".[tts_microsoft]"'
         ) from exc
 
@@ -291,10 +336,7 @@ def _concat_mp3s(inputs: list[Path], output_file: Path) -> None:
     require_ffmpeg()
     with tempfile.TemporaryDirectory(prefix="microsoft-mp3-", dir=output_file.parent) as temp_dir:
         list_path = Path(temp_dir) / "inputs.txt"
-        list_path.write_text(
-            "".join(f"file '{p.resolve().as_posix()}'\n" for p in inputs),
-            encoding="utf-8",
-        )
+        list_path.write_text(ffmpeg_concat_list(inputs), encoding="utf-8")
         subprocess.run(
             ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(list_path), "-c", "copy", str(output_file)],
             check=True,
@@ -376,13 +418,11 @@ def run_tts(
         for index, chunk in enumerate(chunks, start=1):
             part = temp_path / f"part_{index:04d}.mp3"
             service_fallback_applied = (
-                asyncio.run(
-                    _save_edge_payload(
-                        chunk,
-                        part,
-                        voice=voice,
-                        input_format=chunk_format,
-                    )
+                _save_chunk_with_retry(
+                    chunk,
+                    part,
+                    voice=voice,
+                    input_format=chunk_format,
                 )
                 or service_fallback_applied
             )
@@ -422,14 +462,12 @@ def synthesize_to_wav(text: str, out_wav: Path, cfg: MicrosoftConfig) -> None:
         for index, chunk in enumerate(chunks, start=1):
             output_mp3 = temp_path / f"output_{index:04d}.mp3"
             output_wav = temp_path / f"output_{index:04d}.wav"
-            asyncio.run(
-                _save_edge_payload(
-                    chunk,
-                    output_mp3,
-                    voice=cfg.voice,
-                    rate=_rate_percent(cfg.speed),
-                    input_format=chunk_format,
-                )
+            _save_chunk_with_retry(
+                chunk,
+                output_mp3,
+                voice=cfg.voice,
+                rate=_rate_percent(cfg.speed),
+                input_format=chunk_format,
             )
             subprocess.run(
                 ["ffmpeg", "-y", "-i", str(output_mp3), "-c:a", "pcm_s16le", str(output_wav)],

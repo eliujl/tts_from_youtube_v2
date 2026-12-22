@@ -65,3 +65,28 @@ def test_load_pdf_rejects_image_only_document(
 
     with pytest.raises(ValueError, match="OCR"):
         load_text_input(pdf)
+
+
+def test_filler_removal_keeps_real_words() -> None:
+    raw = "I like this model. You know what I mean? Errors are rare."
+    assert basic_cleanup(raw) == raw
+
+
+def test_filler_removal_drops_hesitation_sounds() -> None:
+    raw = "Um, so, uh, she said er, the error was 5%. Hmm. Next point."
+    assert basic_cleanup(raw) == "so she said the error was 5%. Next point."
+
+
+def test_filler_removal_leaves_words_that_contain_fillers() -> None:
+    raw = "The ERP system, umbrella and hummus stay. Uh-oh."
+    assert basic_cleanup(raw) == raw
+
+
+def test_tts_cleanup_keeps_times_and_dates_in_sentences() -> None:
+    text = "The launch is at 10:30 on Friday.\nRevenue grew from 2024-01-05 onward."
+    assert tts_cleanup(text) == text
+
+
+def test_tts_cleanup_removes_transcript_timestamps() -> None:
+    text = "[00:12] Hello there\n0:00 Intro\n12:05 - Second topic\n01:02:03\nSee (1:02) details."
+    assert tts_cleanup(text) == "Hello there\nIntro\nSecond topic\nSee details."
