@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from email.message import Message
 from http.cookiejar import CookieJar
@@ -379,10 +380,12 @@ def test_run_webpage_polishes_and_synthesizes_polished_text(
 
 
 def test_cli_webpage_help_exits_successfully() -> None:
-    result = CliRunner().invoke(app, ["webpage", "--help"])
+    result = CliRunner().invoke(app, ["webpage", "--help"], env={"COLUMNS": "200"})
 
     assert result.exit_code == 0
-    assert "web-timeout" in result.stdout
+    # Rich colors the help on CI runners, which splits option names with ANSI codes.
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+    assert "web-timeout" in plain
 
 
 def test_cli_run_rejects_reddit_with_webpage_hint() -> None:
